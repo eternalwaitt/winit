@@ -842,6 +842,7 @@ impl WindowDelegate {
             window.setContentSize(size);
         }
         app_delegate.handle_window_event(window.id(), WindowEvent::Resized(physical_size));
+        self.view().set_reported_scale_factor(scale_factor);
     }
 
     fn emit_move_event(&self) {

@@ -7,14 +7,15 @@ use objc2::rc::{Retained, WeakId};
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
-    NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+    NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSEventPhase, NSResponder,
+    NSTextInputClient, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
     NSMutableAttributedString, NSNotFound, NSNotificationCenter, NSObject, NSObjectProtocol,
     NSPoint, NSRange, NSRect, NSSize, NSString, NSUInteger,
 };
+use tracing::trace;
 
 use super::app_state::ApplicationDelegate;
 use super::cursor::{default_cursor, invisible_cursor};
@@ -43,6 +44,8 @@ impl Default for CursorState {
         Self { visible: true, cursor: default_cursor() }
     }
 }
+
+const KEY_CODE_ESCAPE: u16 = 0x35;
 
 #[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
 enum ImeState {
@@ -132,6 +135,27 @@ pub struct ViewState {
     forward_key_to_app: Cell<bool>,
 
     marked_text: RefCell<Retained<NSMutableAttributedString>>,
+
+    /// The character the last key press typed. The accent picker shown while holding a key
+    /// replaces it, so it stands in for the text before the cursor.
+    last_typed: RefCell<Option<String>>,
+
+    /// True if the current key event made the text input system call `insertText:` or
+    /// `doCommandBySelector:`.
+    text_client_called: Cell<bool>,
+
+    /// True while the accent picker is open. It handles the keys pressed meanwhile and commits
+    /// its choice after they were delivered.
+    accent_picker_open: Cell<bool>,
+
+    /// True while the marked text stands in for `last_typed`: the text input system asked to
+    /// mark the typed character (the accent picker highlights it while open), so it was deleted
+    /// from the application's text and now lives in the preedit until it is committed.
+    marked_text_replaces_typed: Cell<bool>,
+
+    /// True while `keyDown:` runs `interpretKeyEvents:`, to tell text that a key press commits
+    /// from text committed outside one (a click in the accent picker or a candidate window).
+    in_key_down: Cell<bool>,
     accepts_first_mouse: bool,
 
     // Weak reference because the window keeps a strong reference to the view
@@ -139,6 +163,10 @@ pub struct ViewState {
 
     /// The state of the `Option` as `Alt`.
     option_as_alt: Cell<OptionAsAlt>,
+
+    /// The backing scale factor the application last received in `Resized`, so the one its
+    /// surface is configured for.
+    reported_scale_factor: Cell<f64>,
 }
 
 declare_class!(
@@ -205,6 +233,17 @@ declare_class!(
 
             // It's a workaround for https://github.com/rust-windowing/winit/issues/2640, don't replace with `self.window_id()`.
             if let Some(window) = self.ivars()._ns_window.load() {
+                if window.backingScaleFactor() as f64 != self.ivars().reported_scale_factor.get() {
+                    // The window moved to a screen with another scale factor, and the
+                    // application has not yet received the `ScaleFactorChanged` and `Resized`
+                    // events, which are queued. Its surface still matches the old backing
+                    // store. AppKit calls this synchronously while it relocates windows off a
+                    // removed display, and presenting the stale OpenGL surface there crashes
+                    // inside `-[NSOpenGLContext flushBuffer]`. Redraw once the events have
+                    // been delivered instead.
+                    self.ivars().app_delegate.queue_redraw(window.id());
+                    return;
+                }
                 self.ivars().app_delegate.handle_redraw(window.id());
             }
 
@@ -262,8 +301,11 @@ declare_class!(
         #[method(selectedRange)]
         fn selected_range(&self) -> NSRange {
             trace_scope!("selectedRange");
-            // Documented to return `{NSNotFound, 0}` if there is no selection.
-            NSRange::new(NSNotFound as NSUInteger, 0)
+            match self.ivars().last_typed.borrow().as_deref() {
+                Some(typed) => NSRange::new(NSString::from_str(typed).length(), 0),
+                // Documented to return `{NSNotFound, 0}` if there is no selection.
+                None => NSRange::new(NSNotFound as NSUInteger, 0),
+            }
         }
 
         #[method(setMarkedText:selectedRange:replacementRange:)]
@@ -271,9 +313,8 @@ declare_class!(
             &self,
             string: &NSObject,
             selected_range: NSRange,
-            _replacement_range: NSRange,
+            replacement_range: NSRange,
         ) {
-            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
             trace_scope!("setMarkedText:selectedRange:replacementRange:");
 
             // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
@@ -295,6 +336,40 @@ declare_class!(
                 )
             };
 
+            trace!(
+                marked_len = string.length(),
+                selected = ?(selected_range.location, selected_range.length),
+                replacement = ?(replacement_range.location, replacement_range.length),
+                had_marked_text = unsafe { self.hasMarkedText() },
+                in_key_down = self.ivars().in_key_down.get(),
+                "setMarkedText"
+            );
+
+            // The only text before the cursor this view reports is the character the last key
+            // press typed (see `selectedRange` and `attributedSubstringForProposedRange:`). A
+            // replacement range naming exactly that character, with no composition in progress,
+            // asks to turn it into marked text: the accent picker does this to highlight the
+            // held character while it is open. Delete it from the application's text, or the
+            // preedit shows it a second time and the choice is committed after it.
+            let replaces_typed = replacement_range.location == 0
+                && replacement_range.length > 0
+                && string.length() > 0
+                && self.ivars().ime_allowed.get()
+                && !self.ivars().marked_text_replaces_typed.get()
+                && !unsafe { self.hasMarkedText() };
+            let deleted_typed = replaces_typed
+                .then(|| {
+                    self.ivars()
+                        .last_typed
+                        .borrow()
+                        .as_deref()
+                        .filter(|typed| {
+                            NSString::from_str(typed).length() == replacement_range.length
+                        })
+                        .map(|typed| typed.chars().count())
+                })
+                .flatten();
+
             // Update marked text.
             *self.ivars().marked_text.borrow_mut() = marked_text;
 
@@ -302,6 +377,15 @@ declare_class!(
             if self.ivars().ime_state.get() == ImeState::Disabled {
                 *self.ivars().input_source.borrow_mut() = self.current_input_source();
                 self.queue_event(WindowEvent::Ime(Ime::Enabled));
+            }
+
+            if let Some(before_chars) = deleted_typed {
+                trace!(before_chars, "setMarkedText replaces the typed character");
+                self.ivars().marked_text_replaces_typed.set(true);
+                self.queue_event(WindowEvent::Ime(Ime::DeleteSurrounding {
+                    before_chars,
+                    after_chars: 0,
+                }));
             }
 
             if unsafe { self.hasMarkedText() } {
@@ -337,12 +421,31 @@ declare_class!(
         #[method(unmarkText)]
         fn unmark_text(&self) {
             trace_scope!("unmarkText");
-            *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+            let marked_text = std::mem::replace(
+                &mut *self.ivars().marked_text.borrow_mut(),
+                NSMutableAttributedString::new(),
+            );
+            let replaces_typed = self.ivars().marked_text_replaces_typed.replace(false);
+            trace!(
+                marked_len = marked_text.length(),
+                replaces_typed,
+                in_key_down = self.ivars().in_key_down.get(),
+                "unmarkText"
+            );
 
             let input_context = self.inputContext().expect("input context");
             input_context.discardMarkedText();
 
             self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+            if replaces_typed {
+                // The marked text is the typed character, already deleted from the application's
+                // text (the accent picker was dismissed without a choice): put it back.
+                let string = marked_text.string().to_string();
+                if !string.is_empty() {
+                    self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+                }
+                self.ivars().last_typed.take();
+            }
             if self.is_ime_enabled() {
                 // Leave the Preedit self.ivars()
                 self.ivars().ime_state.set(ImeState::Ground);
@@ -360,11 +463,19 @@ declare_class!(
         #[method_id(attributedSubstringForProposedRange:actualRange:)]
         fn attributed_substring_for_proposed_range(
             &self,
-            _range: NSRange,
-            _actual_range: *mut NSRange,
+            range: NSRange,
+            actual_range: *mut NSRange,
         ) -> Option<Retained<NSAttributedString>> {
             trace_scope!("attributedSubstringForProposedRange:actualRange:");
-            None
+            let typed = self.ivars().last_typed.borrow().as_deref().map(NSString::from_str);
+            typed.filter(|typed| range.location == 0 && range.length == typed.length()).map(
+                |typed| {
+                    if !actual_range.is_null() {
+                        unsafe { *actual_range = range };
+                    }
+                    Retained::into_super(NSMutableAttributedString::from_nsstring(&typed))
+                },
+            )
         }
 
         #[method(characterIndexForPoint:)]
@@ -390,9 +501,10 @@ declare_class!(
         }
 
         #[method(insertText:replacementRange:)]
-        fn insert_text(&self, string: &NSObject, _replacement_range: NSRange) {
-            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
+        fn insert_text(&self, string: &NSObject, replacement_range: NSRange) {
             trace_scope!("insertText:replacementRange:");
+            self.ivars().text_client_called.set(true);
+            self.ivars().accent_picker_open.set(false);
 
             // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
             let string = if string.is_kind_of::<NSAttributedString>() {
@@ -406,12 +518,59 @@ declare_class!(
             };
 
             let is_control = string.chars().next().is_some_and(|c| c.is_control());
+            let in_key_down = self.ivars().in_key_down.get();
+            let has_marked_text = unsafe { self.hasMarkedText() };
+            // Set when the typed character was already deleted and moved into the marked text.
+            let marked_text_replaced_typed =
+                self.ivars().marked_text_replaces_typed.replace(false);
+            trace!(
+                len = string.chars().count(),
+                replacement = ?(replacement_range.location, replacement_range.length),
+                has_marked_text,
+                marked_text_replaced_typed,
+                in_key_down,
+                "insertText"
+            );
+
+            let replaces_last_typed = replacement_range.location != NSNotFound as NSUInteger
+                && replacement_range.length > 0
+                && self.ivars().ime_allowed.get()
+                && !is_control
+                && !has_marked_text;
+            if replaces_last_typed {
+                // The accent picker replaces the character that was typed when the key went down.
+                if let Some(typed) = self.ivars().last_typed.take() {
+                    if !marked_text_replaced_typed {
+                        self.queue_event(WindowEvent::Ime(Ime::DeleteSurrounding {
+                            before_chars: typed.chars().count(),
+                            after_chars: 0,
+                        }));
+                    }
+                    self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+                    if in_key_down {
+                        // The key that chose (a number in the picker) is not text of its own.
+                        self.ivars().ime_state.set(ImeState::Committed);
+                    }
+                }
+                return;
+            }
 
             // Commit only if we have marked text.
-            if unsafe { self.hasMarkedText() } && self.is_ime_enabled() && !is_control {
+            if has_marked_text && self.is_ime_enabled() && !is_control {
                 self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
                 self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
-                self.ivars().ime_state.set(ImeState::Committed);
+                if marked_text_replaced_typed {
+                    self.ivars().last_typed.take();
+                }
+                if in_key_down {
+                    // `keyDown:` clears the marked text and drops the key that committed.
+                    self.ivars().ime_state.set(ImeState::Committed);
+                } else {
+                    // Committed by a click, with no key press to consume the state: clear the
+                    // marked text now and let the next key press through.
+                    *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+                    self.ivars().ime_state.set(ImeState::Ground);
+                }
             }
         }
 
@@ -420,6 +579,7 @@ declare_class!(
         #[method(doCommandBySelector:)]
         fn do_command_by_selector(&self, _command: Sel) {
             trace_scope!("doCommandBySelector:");
+            self.ivars().text_client_called.set(true);
             // We shouldn't forward any character from just committed text, since we'll end up sending
             // it twice with some IMEs like Korean one. We'll also always send `Enter` in that case,
             // which is not desired given it was used to confirm IME input.
@@ -455,6 +615,7 @@ declare_class!(
             // Get the characters from the event.
             let old_ime_state = self.ivars().ime_state.get();
             self.ivars().forward_key_to_app.set(false);
+            self.ivars().text_client_called.set(false);
             let event = replace_event(event, self.option_as_alt());
 
             // The `interpretKeyEvents` function might call
@@ -465,7 +626,9 @@ declare_class!(
             // is not handled by IME and should be handled by the application)
             if self.ivars().ime_allowed.get() {
                 let events_for_nsview = NSArray::from_slice(&[&*event]);
+                self.ivars().in_key_down.set(true);
                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
+                self.ivars().in_key_down.set(false);
 
                 // If the text was committed we must treat the next keyboard event as IME related.
                 if self.ivars().ime_state.get() == ImeState::Committed {
@@ -487,8 +650,58 @@ declare_class!(
                 _ => old_ime_state != self.ivars().ime_state.get(),
             };
 
+            let is_repeat = unsafe { event.isARepeat() };
+
+            // The accent picker takes over a held key without telling the text client.
+            let is_plain_key = !unsafe { event.modifierFlags() }.intersects(
+                NSEventModifierFlags::NSEventModifierFlagCommand
+                    | NSEventModifierFlags::NSEventModifierFlagControl
+                    | NSEventModifierFlags::NSEventModifierFlagOption,
+            );
+            let held_into_accent_picker = is_repeat
+                && is_plain_key
+                && self.ivars().ime_allowed.get()
+                && !self.ivars().text_client_called.get()
+                && self.ivars().last_typed.borrow().is_some();
+            if held_into_accent_picker {
+                self.ivars().accent_picker_open.set(true);
+            }
+
+            // The picker handles its own keys (choosing, navigating, dismissing).
+            let handled_by_accent_picker = !is_repeat
+                && is_plain_key
+                && self.ivars().accent_picker_open.get()
+                && !self.ivars().text_client_called.get();
+            if handled_by_accent_picker {
+                if unsafe { event.keyCode() } == KEY_CODE_ESCAPE {
+                    self.ivars().accent_picker_open.set(false);
+                }
+                return;
+            }
+
+            if !is_repeat {
+                self.ivars().accent_picker_open.set(false);
+                if !unsafe { self.hasMarkedText() } {
+                    self.ivars().marked_text_replaces_typed.set(false);
+                }
+                let typed = (self.ivars().text_client_called.get()
+                    && !had_ime_input
+                    && !self.ivars().forward_key_to_app.get())
+                    .then(|| unsafe { event.characters() }.map(|string| string.to_string()))
+                    .flatten()
+                    .filter(|string| {
+                        let mut chars = string.chars();
+                        chars.next().is_some_and(|c| !c.is_control()) && chars.next().is_none()
+                    });
+                *self.ivars().last_typed.borrow_mut() = typed;
+            }
+
+            if held_into_accent_picker {
+                return;
+            }
+
             if !had_ime_input || self.ivars().forward_key_to_app.get() {
-                let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
+                let key_event = create_key_event(&event, true, is_repeat);
                 self.queue_event(WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
                     event: key_event,
@@ -581,6 +794,7 @@ declare_class!(
         #[method(mouseDown:)]
         fn mouse_down(&self, event: &NSEvent) {
             trace_scope!("mouseDown:");
+            self.ivars().accent_picker_open.set(false);
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Pressed);
         }
@@ -804,9 +1018,15 @@ impl WinitView {
             ime_allowed: Default::default(),
             forward_key_to_app: Default::default(),
             marked_text: Default::default(),
+            last_typed: Default::default(),
+            text_client_called: Default::default(),
+            accent_picker_open: Default::default(),
+            marked_text_replaces_typed: Default::default(),
+            in_key_down: Default::default(),
             accepts_first_mouse,
             _ns_window: WeakId::new(&window.retain()),
             option_as_alt: Cell::new(option_as_alt),
+            reported_scale_factor: Cell::new(window.backingScaleFactor() as f64),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), init] };
 
@@ -841,6 +1061,10 @@ impl WinitView {
 
     fn scale_factor(&self) -> f64 {
         self.window().backingScaleFactor() as f64
+    }
+
+    pub(super) fn set_reported_scale_factor(&self, scale_factor: f64) {
+        self.ivars().reported_scale_factor.set(scale_factor);
     }
 
     fn is_ime_enabled(&self) -> bool {
@@ -887,7 +1111,20 @@ impl WinitView {
         }
 
         // Clear markedText
-        *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+        let marked_text = std::mem::replace(
+            &mut *self.ivars().marked_text.borrow_mut(),
+            NSMutableAttributedString::new(),
+        );
+        self.ivars().last_typed.take();
+        if self.ivars().marked_text_replaces_typed.replace(false) {
+            // The marked text is the typed character, already deleted from the application's
+            // text: put it back before IME goes away.
+            let string = marked_text.string().to_string();
+            self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+            if !string.is_empty() {
+                self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+            }
+        }
 
         if self.ivars().ime_state.get() != ImeState::Disabled {
             self.ivars().ime_state.set(ImeState::Disabled);

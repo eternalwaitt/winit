@@ -3,6 +3,8 @@
 //! A drag that offers `text/uri-list` is accepted with the copy action. Its list is read as soon
 //! as it enters a window, so the window hears `HoveredFile` for each local file while the drag is
 //! over it, `HoveredFileCancelled` when it leaves, and `DroppedFile` for each file once dropped.
+//! The drag also moves the window's cursor (`CursorMoved`, then `CursorLeft` if it leaves without
+//! a drop), since the compositor sends no pointer events while it lasts.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -24,9 +26,10 @@ use sctk::reexports::client::protocol::wl_data_source::WlDataSource;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 
+use crate::dpi::LogicalPosition;
 use crate::event::WindowEvent;
 use crate::platform_impl::wayland::state::WinitState;
-use crate::platform_impl::wayland::{make_wid, WindowId};
+use crate::platform_impl::wayland::{make_wid, DeviceId, WindowId};
 
 const URI_LIST: &str = "text/uri-list";
 
@@ -59,6 +62,28 @@ impl WinitState {
         if drag.hovered {
             self.events_sink.push_window_event(WindowEvent::HoveredFileCancelled, drag.window_id);
         }
+        let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
+        self.events_sink.push_window_event(WindowEvent::CursorLeft { device_id }, drag.window_id);
+        self.dispatched_events = true;
+    }
+
+    /// Moves the window's cursor with a seat's file drag. The compositor sends no pointer events
+    /// during a drag, so this is the only way the window learns where the files would land.
+    fn move_file_drag(&mut self, seat: &ObjectId, x: f64, y: f64) {
+        let Some(window_id) = self
+            .seats
+            .get(seat)
+            .and_then(|seat| seat.file_drag.as_ref())
+            .map(|drag| drag.window_id)
+        else {
+            return;
+        };
+        let Some(window) = self.windows.get_mut().get(&window_id) else { return };
+        let position =
+            LogicalPosition::new(x, y).to_physical(window.lock().unwrap().scale_factor());
+        let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
+        self.events_sink
+            .push_window_event(WindowEvent::CursorMoved { device_id, position }, window_id);
         self.dispatched_events = true;
     }
 
@@ -143,8 +168,8 @@ impl DataDeviceHandler for WinitState {
         conn: &Connection,
         _: &QueueHandle<Self>,
         data_device: &WlDataDevice,
-        _: f64,
-        _: f64,
+        x: f64,
+        y: f64,
         surface: &WlSurface,
     ) {
         let data = data_device.data::<DataDeviceData>().unwrap();
@@ -197,6 +222,7 @@ impl DataDeviceHandler for WinitState {
             hovered: false,
             dropped: false,
         });
+        self.move_file_drag(&seat, x, y);
     }
 
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, data_device: &WlDataDevice) {
@@ -217,10 +243,11 @@ impl DataDeviceHandler for WinitState {
         conn: &Connection,
         _: &QueueHandle<Self>,
         data_device: &WlDataDevice,
-        _: f64,
-        _: f64,
+        x: f64,
+        y: f64,
     ) {
         let seat = data_device.data::<DataDeviceData>().unwrap().seat().id();
+        self.move_file_drag(&seat, x, y);
         // Some compositors want the type accepted again as the drag moves. The actions are not
         // set again: that restarts the negotiation and can turn a quick drop into a leave.
         if let Some(drag) = self.seats.get(&seat).and_then(|seat| seat.file_drag.as_ref()) {

@@ -183,6 +183,8 @@ pub enum WindowEvent {
     ///
     /// When the user hovers multiple files at once, this event will be emitted for each file
     /// separately.
+    ///
+    /// On Wayland and X11, [`WindowEvent::CursorMoved`] reports where the files are meanwhile.
     HoveredFile(PathBuf),
 
     /// A file was hovered, but has exited the window.
@@ -804,6 +806,17 @@ pub enum Ime {
     ///
     /// Right before this event winit will send empty [`Self::Preedit`] event.
     Commit(String),
+
+    /// Notifies when text around the cursor should be deleted, usually right before a
+    /// [`Self::Commit`] that replaces it.
+    ///
+    /// The counts are numbers of characters, not bytes.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **macOS:** Sent when the accent picker shown while holding a key replaces the character
+    ///   that key typed.
+    DeleteSurrounding { before_chars: usize, after_chars: usize },
 
     /// Notifies when the IME was disabled.
     ///
