@@ -42,13 +42,29 @@ changelog entry.
 
 ### Added
 
+- On Wayland, add `Clipboard::load_bytes` to read an offered MIME type through the window's existing data device.
 - On Wayland, emit `WindowEvent::Occluded` when the compositor suspends or resumes the window
   (xdg-shell v6 `suspended` state).
 - On Wayland, add `WindowExtWayland::notify_presentation_paused`, which lets winit commit a
   suspended window's configures while the application isn't presenting.
 - On macOS, add the opt-in `macos-quit-as-close` feature to review native Quit requests through window close handlers and return normally from `run_app_on_demand`.
+- Add `Ime::DeleteSurrounding`, implemented on macOS, for input that replaces text before the cursor.
+- On macOS, with `macos-quit-as-close`, add `take_quit_request` to tell a Quit from a window's close button, including a Quit that arrived while no event loop ran.
+- On macOS, with `macos-quit-as-close`, keep a quit Apple Event's sender waiting for the application's answer instead of replying "User canceled" (-128) at once, and add `reply_to_quit_request` to decline it.
+- On Wayland and X11, emit `WindowEvent::CursorMoved` while files are dragged over the window, and
+  `WindowEvent::CursorLeft` when they leave without a drop.
 
 ### Fixed
 
 - On Windows, fix runaway window growth when dragging across monitors with
   different DPI scale factors.
+- On macOS, show the accent picker when a letter key is held, and replace the typed letter with the choice.
+- On macOS, don't redraw synchronously from `drawRect:` while a scale factor change is still
+  queued, which crashed OpenGL applications when a display was unplugged.
+- On macOS, stop the accent picker from leaving the held letter in front of the choice when it marks that letter while open.
+- On macOS, let the next key press through after a click commits IME text.
+- On Wayland, bind outputs and seats announced at runtime only after a round trip, so one the
+  compositor added and removed while the event loop was not running no longer closes the connection.
+- On Windows, keep a window within its minimum and maximum size when the system moves it, as
+  it does when the window's monitor is disconnected.
+- On Windows, fix the classic title bar and border flashing over a window as it leaves fullscreen.

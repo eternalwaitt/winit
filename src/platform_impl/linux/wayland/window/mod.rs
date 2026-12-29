@@ -40,7 +40,6 @@ pub use state::WindowState;
 
 /// The Wayland window.
 pub struct Window {
-    clipboard: Arc<super::clipboard::ClipboardState>,
     /// Reference to the underlying SCTK window.
     window: SctkWindow,
 
@@ -218,7 +217,6 @@ impl Window {
         event_loop_awakener.ping();
 
         Ok(Self {
-            clipboard: state.clipboard.clone(),
             window,
             display,
             monitors,
@@ -640,7 +638,9 @@ impl Window {
         files: &[std::path::PathBuf],
         completed: Box<dyn FnOnce(bool) + Send>,
     ) -> std::io::Result<()> {
-        self.clipboard.start_file_drag(self.surface(), files, completed)
+        // Taken out of the lock: the drag may call back into the window.
+        let clipboard = self.window_state.lock().unwrap().clipboard.clone();
+        clipboard.start_file_drag(self.surface(), files, completed)
     }
 
     pub fn surface(&self) -> &WlSurface {

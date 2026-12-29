@@ -13,7 +13,15 @@ use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProto
 #[cfg(feature = "macos-quit-as-close")]
 use super::window::WinitWindow;
 #[cfg(feature = "macos-quit-as-close")]
+use objc2::{msg_send, sel};
+#[cfg(feature = "macos-quit-as-close")]
 use objc2_app_kit::NSApplicationTerminateReply;
+#[cfg(feature = "macos-quit-as-close")]
+use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager};
+#[cfg(feature = "macos-quit-as-close")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "macos-quit-as-close")]
+use std::sync::Mutex;
 
 use super::event_handler::EventHandler;
 use super::event_loop::{notify_windows_of_exit, stop_app_immediately, ActiveEventLoop, PanicInfo};
@@ -22,6 +30,102 @@ use super::{menu, WindowId, DEVICE_ID};
 use crate::event::{DeviceEvent, Event, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow};
 use crate::window::WindowId as RootWindowId;
+
+/// A native Quit request that has not yet been sent to the windows as close
+/// requests. Process-wide, so a request that arrives while no event loop runs
+/// (an application running AppKit's loop itself between windows) still
+/// reaches the next one.
+#[cfg(feature = "macos-quit-as-close")]
+static QUIT_DISPATCH: AtomicBool = AtomicBool::new(false);
+
+/// A native Quit request the application has not yet asked about with
+/// [`take_quit_request`].
+#[cfg(feature = "macos-quit-as-close")]
+static QUIT_REQUEST: AtomicBool = AtomicBool::new(false);
+
+/// Quit Apple Events (the Dock's Quit, `tell application "X" to quit`, a
+/// logout, restart or shut down) whose senders still wait for an answer.
+///
+/// Each is suspended rather than answered when it arrives: AppKit's own
+/// handler would answer as soon as the delegate cancels, and the sender would
+/// read "User canceled" (-128) even when the application then quits, which
+/// at a logout stops the logout. The events are kept by their suspension IDs.
+#[cfg(feature = "macos-quit-as-close")]
+static QUIT_EVENTS: Mutex<QuitEvents> =
+    Mutex::new(QuitEvents { waiting: Vec::new(), taken: Vec::new() });
+
+#[cfg(feature = "macos-quit-as-close")]
+struct QuitEvents {
+    /// Events of a request [`take_quit_request`] has not reported yet.
+    waiting: Vec<usize>,
+    /// Events of a request it has reported, for [`reply_to_quit_request`].
+    taken: Vec<usize>,
+}
+
+#[cfg(feature = "macos-quit-as-close")]
+fn quit_events() -> std::sync::MutexGuard<'static, QuitEvents> {
+    QUIT_EVENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The quit Apple Event: `kCoreEventClass`, `kAEQuitApplication`.
+#[cfg(feature = "macos-quit-as-close")]
+const QUIT_EVENT: (u32, u32) = (u32::from_be_bytes(*b"aevt"), u32::from_be_bytes(*b"quit"));
+
+/// Whether a native Quit request arrived since the last call, clearing it, and
+/// cancelling the close requests it would still send to the windows.
+#[cfg(feature = "macos-quit-as-close")]
+pub(crate) fn take_quit_request() -> bool {
+    QUIT_DISPATCH.store(false, Ordering::SeqCst);
+    let mut events = quit_events();
+    let waiting = mem::take(&mut events.waiting);
+    events.taken.extend(waiting);
+    QUIT_REQUEST.swap(false, Ordering::SeqCst)
+}
+
+/// Answers the quit Apple Events of the requests [`take_quit_request`] has
+/// reported: the application quits, or it keeps running.
+#[cfg(feature = "macos-quit-as-close")]
+pub(crate) fn reply_to_quit_request(quit: bool) {
+    let taken = mem::take(&mut quit_events().taken);
+    answer_quit_events(taken, quit);
+}
+
+/// Resumes suspended quit Apple Events, which sends their replies: no error
+/// when the application quits, "User canceled" when it keeps running.
+#[cfg(feature = "macos-quit-as-close")]
+fn answer_quit_events(events: Vec<usize>, quit: bool) {
+    if events.is_empty() {
+        return;
+    }
+    if MainThreadMarker::new().is_none() {
+        // The events were suspended on the main thread, and the manager is
+        // the main thread's. Keep them: exiting answers them as a quit.
+        tracing::warn!("reply_to_quit_request must be called on the main thread");
+        quit_events().taken.extend(events);
+        return;
+    }
+    // SAFETY: The shared manager is used on the main thread, where the events
+    // were suspended.
+    let manager = unsafe { NSAppleEventManager::sharedAppleEventManager() };
+    for event in events {
+        let id = event as *mut std::ffi::c_void;
+        if !quit {
+            // SAFETY: `id` came from `suspendCurrentAppleEvent` and has not
+            // been resumed: each is taken out of the list before it is.
+            let reply = unsafe { manager.replyAppleEventForSuspensionID(id) };
+            // `userCanceledErr` in the reply's `keyErrorNumber`, as AppKit's
+            // own handler answers a cancelled termination.
+            let error = unsafe { NSAppleEventDescriptor::descriptorWithInt32(-128) };
+            let keyword = u32::from_be_bytes(*b"errn");
+            // SAFETY: `setParamDescriptor:forKeyword:` takes a descriptor and
+            // an `AEKeyword` (a `FourCharCode`) and returns nothing.
+            let _: () =
+                unsafe { msg_send![&*reply, setParamDescriptor: &*error, forKeyword: keyword] };
+        }
+        // SAFETY: As above; resuming ends the suspension and sends the reply.
+        unsafe { manager.resumeWithSuspensionID(id) };
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct AppState {
@@ -40,8 +144,6 @@ pub(super) struct AppState {
     is_running: Cell<bool>,
     /// Whether the user has requested the event loop to exit.
     exit: Cell<bool>,
-    #[cfg(feature = "macos-quit-as-close")]
-    quit_requested: Cell<bool>,
     control_flow: Cell<ControlFlow>,
     waker: RefCell<EventLoopWaker>,
     start_time: Cell<Option<Instant>>,
@@ -73,7 +175,12 @@ declare_class!(
         fn app_should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
             // Return to the normal run loop; do not terminate underneath the
             // application's close confirmation or enter AppKit's modal wait.
-            self.ivars().quit_requested.set(true);
+            // `NSTerminateLater` would run that wait in the modal panel mode
+            // until a reply, and a reply of YES ends the process inside
+            // `terminate:`, before `run_app_on_demand` returns. A quit Apple
+            // Event's sender waits for `reply_to_quit_request` instead.
+            QUIT_DISPATCH.store(true, Ordering::SeqCst);
+            QUIT_REQUEST.store(true, Ordering::SeqCst);
             self.ivars().run_loop.wakeup();
             NSApplicationTerminateReply::NSTerminateCancel
         }
@@ -88,7 +195,82 @@ declare_class!(
             self.will_terminate(notification)
         }
     }
+
 );
+
+#[cfg(feature = "macos-quit-as-close")]
+declare_class!(
+    /// Receives quit Apple Events. Kept for the process once installed: the
+    /// manager does not retain its handlers, and AppKit holds the application
+    /// delegate weakly.
+    struct QuitEventHandler;
+
+    unsafe impl ClassType for QuitEventHandler {
+        type Super = NSObject;
+        type Mutability = mutability::MainThreadOnly;
+        const NAME: &'static str = "WinitQuitEventHandler";
+    }
+
+    impl DeclaredClass for QuitEventHandler {}
+
+    unsafe impl QuitEventHandler {
+        /// A quit Apple Event. Its sender waits until the application
+        /// answers through `reply_to_quit_request`, or exits.
+        #[method(handleQuitEvent:withReplyEvent:)]
+        fn handle_quit_event(
+            &self,
+            _event: &NSAppleEventDescriptor,
+            _reply: &NSAppleEventDescriptor,
+        ) {
+            // SAFETY: Called by the manager on the main thread while it
+            // dispatches this event, which is the current one.
+            let id = unsafe {
+                NSAppleEventManager::sharedAppleEventManager().suspendCurrentAppleEvent()
+            };
+            if !id.is_null() {
+                quit_events().waiting.push(id as usize);
+            }
+            // The request itself goes through `terminate:` as AppKit's own
+            // handler sends it, so `applicationShouldTerminate:` (and whatever
+            // the application wrapped around it) sees every Quit.
+            let app = NSApplication::sharedApplication(MainThreadMarker::from(self));
+            // SAFETY: Main-thread AppKit call with no sender.
+            unsafe { app.terminate(None) };
+        }
+    }
+);
+
+/// Handles quit Apple Events from now on, replacing the handler AppKit
+/// installs while it launches. Once per process.
+#[cfg(feature = "macos-quit-as-close")]
+fn install_quit_event_handler(mtm: MainThreadMarker) {
+    thread_local! {
+        static HANDLER: std::cell::OnceCell<Retained<QuitEventHandler>> =
+            const { std::cell::OnceCell::new() };
+    }
+    HANDLER.with(|handler| {
+        if handler.get().is_some() {
+            return;
+        }
+        let this = mtm.alloc::<QuitEventHandler>().set_ivars(());
+        // SAFETY: `NSObject`'s designated initializer.
+        let this: Retained<QuitEventHandler> = unsafe { msg_send_id![super(this), init] };
+        let (class, id) = QUIT_EVENT;
+        // SAFETY: The selector is defined on the handler with the signature
+        // the manager calls (`handleEvent:withReplyEvent:`), and the handler
+        // is kept below for the rest of the process.
+        let _: () = unsafe {
+            msg_send![
+                &*NSAppleEventManager::sharedAppleEventManager(),
+                setEventHandler: &*this,
+                andSelector: sel!(handleQuitEvent:withReplyEvent:),
+                forEventClass: class,
+                andEventID: id,
+            ]
+        };
+        let _ = handler.set(this);
+    });
+}
 
 impl ApplicationDelegate {
     pub(super) fn new(
@@ -110,8 +292,6 @@ impl ApplicationDelegate {
             is_launched: Cell::new(false),
             is_running: Cell::new(false),
             exit: Cell::new(false),
-            #[cfg(feature = "macos-quit-as-close")]
-            quit_requested: Cell::new(false),
             control_flow: Cell::new(ControlFlow::default()),
             waker: RefCell::new(EventLoopWaker::new()),
             start_time: Cell::new(None),
@@ -176,6 +356,11 @@ impl ApplicationDelegate {
             // overriding of the default menu even if it's created
             menu::initialize(&app);
         }
+
+        // AppKit installs its own quit handler while it launches, which this
+        // replaces.
+        #[cfg(feature = "macos-quit-as-close")]
+        install_quit_event_handler(mtm);
 
         self.ivars().waker.borrow_mut().start();
 
@@ -257,6 +442,16 @@ impl ApplicationDelegate {
     /// and we won't need to re-launch the app if subsequent EventLoops are run.
     pub fn internal_exit(&self) {
         self.handle_event(Event::LoopExiting);
+
+        // A Quit the application never asked about with `take_quit_request`
+        // ends here: it reviewed the request through its windows' close
+        // requests, and the loop exits. One it asked about is its own to
+        // answer, as it may keep running.
+        #[cfg(feature = "macos-quit-as-close")]
+        {
+            let waiting = mem::take(&mut quit_events().waiting);
+            answer_quit_events(waiting, true);
+        }
 
         self.set_is_running(false);
         self.set_stop_on_redraw(false);
@@ -417,7 +612,7 @@ impl ApplicationDelegate {
         self.handle_event(Event::UserEvent(HandlePendingUserEvents));
 
         #[cfg(feature = "macos-quit-as-close")]
-        if self.ivars().quit_requested.replace(false) {
+        if QUIT_DISPATCH.swap(false, Ordering::SeqCst) {
             // This boundary runs after resumed/initial window construction and
             // outside application callbacks. Retain only winit windows: native
             // file panels must keep their own cancellation/lifetime rules.

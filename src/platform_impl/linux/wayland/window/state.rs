@@ -33,6 +33,7 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use crate::cursor::CustomCursor as RootCustomCursor;
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use crate::error::{ExternalError, NotSupportedError};
+use crate::platform_impl::wayland::clipboard::ClipboardState;
 use crate::platform_impl::wayland::logical_to_physical_rounded;
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
@@ -56,6 +57,9 @@ const MIN_WINDOW_SIZE: LogicalSize<u32> = LogicalSize::new(2, 1);
 pub struct WindowState {
     /// The connection to Wayland server.
     pub connection: Connection,
+
+    /// The clipboard, whose data device starts the window's file drags.
+    pub clipboard: Arc<ClipboardState>,
 
     /// The `Shm` to set cursor.
     pub shm: WlShm,
@@ -177,6 +181,7 @@ impl WindowState {
         theme: Option<Theme>,
     ) -> Self {
         let compositor = winit_state.compositor_state.clone();
+        let clipboard = winit_state.clipboard.clone();
         let pointer_constraints = winit_state.pointer_constraints.clone();
         let viewport = winit_state
             .viewporter_state
@@ -191,6 +196,7 @@ impl WindowState {
             blur: None,
             blur_manager: winit_state.kwin_blur_manager.clone(),
             compositor,
+            clipboard,
             connection,
             csd_fails: false,
             cursor_grab_mode: GrabState::new(),

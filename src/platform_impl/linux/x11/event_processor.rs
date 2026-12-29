@@ -475,20 +475,11 @@ impl EventProcessor {
             // over our window. We emit HoveredFile in response; while the macOS backend
             // does that upon a drag entering, XDND doesn't have access to the actual drop
             // data until this event. For parity with other platforms, we only emit
-            // `HoveredFile` the first time, though if winit's API is later extended to
-            // supply position updates with `HoveredFile` or another event, implementing
-            // that here would be trivial.
+            // `HoveredFile` the first time. The position moves the cursor below.
 
             let source_window = xev.data.get_long(0) as xproto::Window;
 
-            // Equivalent to `(x << shift) | y`
-            // where `shift = mem::size_of::<c_short>() * 8`
-            // Note that coordinates are in "desktop space", not "window space"
-            // (in X11 parlance, they're root window coordinates)
-            // let packed_coordinates = xev.data.get_long(2);
-            // let shift = mem::size_of::<libc::c_short>() * 8;
-            // let x = packed_coordinates >> shift;
-            // let y = packed_coordinates & !(x << shift);
+            // The position is packed as `(x << 16) | y` in root window coordinates.
 
             // By our own state flow, `version` should never be `None` at this point.
             let version = self.dnd.version.unwrap_or(5);
@@ -513,6 +504,24 @@ impl EventProcessor {
             }
 
             self.dnd.source_window = Some(source_window);
+
+            // The source holds the pointer for the whole drag, so this is the only place the
+            // window learns where the files would land: report it as the cursor.
+            let packed = xev.data.get_long(2);
+            let (root_x, root_y) = (((packed >> 16) & 0xffff) as i16, (packed & 0xffff) as i16);
+            if let Ok(origin) = wt.xconn.translate_coords(window, wt.root) {
+                let position = PhysicalPosition::new(
+                    f64::from(i32::from(root_x) - i32::from(origin.dst_x)),
+                    f64::from(i32::from(root_y) - i32::from(origin.dst_y)),
+                );
+                let device_id = mkdid(util::VIRTUAL_CORE_POINTER);
+                let event = Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::CursorMoved { device_id, position },
+                };
+                callback(&self.target, event);
+            }
+
             if self.dnd.result.is_none() {
                 let time = if version >= 1 {
                     xev.data.get_long(3) as xproto::Timestamp
@@ -568,9 +577,18 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndLeave] as c_ulong {
+            // Set only by an accepted `XdndPosition`, so a drag without files, which never moved
+            // the cursor, does not take it away either.
+            let moved_cursor = self.dnd.source_window.is_some();
             self.dnd.reset();
             let event = Event::WindowEvent { window_id, event: WindowEvent::HoveredFileCancelled };
             callback(&self.target, event);
+            if moved_cursor {
+                let device_id = mkdid(util::VIRTUAL_CORE_POINTER);
+                let event =
+                    Event::WindowEvent { window_id, event: WindowEvent::CursorLeft { device_id } };
+                callback(&self.target, event);
+            }
         }
     }
 
